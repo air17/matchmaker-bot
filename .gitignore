@@ -18,3 +18,8 @@ matchmaking.db
 
 credentials.json
 *.log
+
+# SQLite WAL and worker lock files
+*.db-wal
+*.db-shm
+*.db.sync.lock

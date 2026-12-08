@@ -1,0 +1,20 @@
+import os
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+INITIAL_ADMIN_ID = os.getenv("INITIAL_ADMIN_ID")
+INITIAL_ADMIN_USERNAME = os.getenv("INITIAL_ADMIN_USERNAME")
+DB_FILE = os.getenv("DB_FILE", "matchmaking.db")
+GOOGLE_CREDENTIALS_FILE = os.getenv("GOOGLE_CREDENTIALS_FILE", "credentials.json")
+SPREADSHEET_A_ID = os.getenv("SPREADSHEET_A_ID")
+SPREADSHEET_B_ID = os.getenv("SPREADSHEET_B_ID")
+SPREADSHEET_C_ID = os.getenv("SPREADSHEET_C_ID")
+GOOGLE_METADATA_TTL = float(os.getenv("GOOGLE_METADATA_TTL", "60"))
+GOOGLE_BATCH_MAX_BYTES = int(os.getenv("GOOGLE_BATCH_MAX_BYTES", "1500000"))
+GOOGLE_BATCH_MAX_OPERATIONS = int(os.getenv("GOOGLE_BATCH_MAX_OPERATIONS", "100"))
+GOOGLE_TIMEOUT = float(os.getenv("GOOGLE_TIMEOUT", "20"))
+SYNC_POLL_INTERVAL = 1.0
+SYNC_COALESCE_INTERVAL = 2.0

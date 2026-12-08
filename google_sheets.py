@@ -1,537 +1,747 @@
-import gspread
+import asyncio
+import json
+import re
+import time
+from collections import defaultdict
+from dataclasses import dataclass, replace
+from urllib.parse import quote
+
 import gspread_asyncio
-import os
-from dotenv import load_dotenv
-from itertools import combinations
 from google.oauth2.service_account import Credentials
-import database as db
+from gspread.exceptions import APIError
+from gspread.utils import absolute_range_name, numericise_all
 
-load_dotenv()
+import config
 
-SPREADSHEET_A_ID = os.getenv("SPREADSHEET_A_ID")
-SPREADSHEET_B_ID = os.getenv("SPREADSHEET_B_ID")
-SPREADSHEET_C_ID = os.getenv("SPREADSHEET_C_ID")
-GOOGLE_CREDENTIALS_FILE = os.getenv("GOOGLE_CREDENTIALS_FILE")
+ROSTER = "Пользователи"
+SUMMARY = "Топ мэтчей"
+QUESTION_HEADER = ["Имя", "Username", "Ответ"]
+ROSTER_HEADER = ["ID пользователя", "Имя", "Username", "Пол", "Ищет", "Статус"]
+SUMMARY_HEADER = ["Пользователь", "Лучший мэтч", "Совпадений", "Совпавшие вопросы"]
+PERSONAL_HEADER = ["Мэтч", "Совпадений", "Совпавшие вопросы"]
+QUESTION_TAB = re.compile(r"Вопрос (\d+)")
+MOVING_TAB = re.compile(r"__matchmaker_move_\d+")
+
+
+class SheetsConfigurationError(Exception):
+    pass
+
+
+class StaleMetadata(Exception):
+    pass
 
 
 def get_creds():
-    creds = Credentials.from_service_account_file(GOOGLE_CREDENTIALS_FILE)
-    scoped = creds.with_scopes(
-        [
-            "https://spreadsheets.google.com/feeds",
-            "https://www.googleapis.com/auth/spreadsheets",
-            "https://www.googleapis.com/auth/drive",
-        ]
-    )
-    return scoped
-
-
-agcm = gspread_asyncio.AsyncioGspreadClientManager(get_creds)
-
-
-async def get_client():
-    if not GOOGLE_CREDENTIALS_FILE or not os.path.exists(GOOGLE_CREDENTIALS_FILE):
-        return None
-    try:
-        client = await agcm.authorize()
-        return client
-    except Exception as e:
-        print(f"Auth error: {e}")
-        return None
-
-
-async def sync_questions():
-    """Reads Spreadsheet A and returns formatted questions for SQLite."""
-    client = await get_client()
-    if not client:
-        return []
-    try:
-        sheet_a = await client.open_by_key(SPREADSHEET_A_ID)
-        ws = await sheet_a.get_worksheet(0)
-        records = await ws.get_all_records()
-        questions_data = []
-        for row in records:
-            q_text = row.get("Question_Text")
-            if not q_text:
-                continue
-            options = []
-            for key, val in row.items():
-                if key.startswith("Option_") and val and str(val).strip():
-                    options.append(str(val).strip())
-            questions_data.append({"text": q_text, "options": options})
-        return questions_data
-    except Exception as e:
-        print(f"Error syncing questions: {e}")
-        return []
-
-
-async def _ensure_b_client():
-    client = await get_client()
-    if not client:
-        return None, None
-    try:
-        b_sheet = await client.open_by_key(SPREADSHEET_B_ID)
-        return client, b_sheet
-    except Exception as e:
-        print(f"Error opening Spreadsheet B: {e}")
-        return None, None
-
-
-async def _ensure_c_client():
-    client = await get_client()
-    if not client:
-        return None, None
-
-    try:
-        c_sheet = await client.open_by_key(SPREADSHEET_C_ID)
-        return client, c_sheet
-    except Exception as e:
-        print(f"Error opening Spreadsheet C: {e}")
-        return None, None
-
-
-async def sync_answers(questions):
-    _, b_sheet = await _ensure_b_client()
-    if not b_sheet:
-        return []
-    answers_data = []
-    for idx, q in enumerate(questions):
-        q_tab_name = f"Вопрос {idx + 1}"
-        try:
-            ws = await b_sheet.worksheet(q_tab_name)
-            rows = await ws.get_all_values()
-            if len(rows) > 2:
-                for row in rows[2:]:
-                    if len(row) >= 3:
-                        name = row[0].strip()
-                        answer_text = row[2].strip()
-                        if name and answer_text:
-                            answers_data.append(
-                                {
-                                    "name": name,
-                                    "question_text": q["text"],
-                                    "answer_text": answer_text,
-                                }
-                            )
-        except gspread.exceptions.WorksheetNotFound:
-            pass
-        except Exception as e:
-            print(f"Ошибка синхронизации ответов для {q_tab_name}: {e}")
-    return answers_data
-
-
-async def update_user_roster():
-    """Writes all users to 'Users' tab in Spreadsheet B."""
-    _, b_sheet = await _ensure_b_client()
-    if not b_sheet:
-        return
-
-    try:
-        ws = await b_sheet.worksheet("Пользователи")
-    except gspread.exceptions.WorksheetNotFound:
-        ws = await b_sheet.add_worksheet(title="Пользователи", rows=100, cols=10)
-        await ws.append_row(
-            ["ID пользователя", "Имя", "Username", "Пол", "Ищет", "Статус"]
-        )
-
-    users = db.get_all_users()
-    rows = [["ID пользователя", "Имя", "Username", "Пол", "Ищет", "Статус"]]
-    for user in users:
-        rows.append(
-            [
-                user["user_id"],
-                user["name"],
-                user["username"] if user["username"] else "",
-                user["gender"],
-                user["looking_for"],
-                user.get("status", ""),
-            ]
-        )
-
-    await ws.clear()
-    await ws.update(rows)
-
-
-async def ensure_question_sheets(questions):
-    """Ensures that each question has a corresponding tab in Spreadsheet B."""
-    _, b_sheet = await _ensure_b_client()
-    if not b_sheet:
-        return
-
-    worksheets = await b_sheet.worksheets()
-    ws_map = {ws.title: ws for ws in worksheets}
-
-    formatting_requests = []
-    for idx, q in enumerate(questions):
-        q_tab_name = f"Вопрос {idx + 1}"
-        if q_tab_name not in ws_map:
-            ws = await b_sheet.add_worksheet(title=q_tab_name, rows=100, cols=3)
-            await ws.append_row([q["text"]])
-            await ws.append_row(["Имя", "Username", "Ответ"])
-        else:
-            ws = ws_map[q_tab_name]
-            first_row = await ws.row_values(1)
-            if not first_row or first_row[0] != q["text"]:
-                await ws.update_cell(1, 1, q["text"])
-
-        # Add formatting requests for this question sheet
-        formatting_requests.extend(
-            [
-                {
-                    "repeatCell": {
-                        "range": {
-                            "sheetId": ws.id,
-                            "startRowIndex": 0,
-                            "endRowIndex": 1,
-                            "startColumnIndex": 0,
-                            "endColumnIndex": 1,
-                        },
-                        "cell": {"userEnteredFormat": {"textFormat": {"bold": True}}},
-                        "fields": "userEnteredFormat.textFormat.bold",
-                    }
-                },
-                {
-                    "repeatCell": {
-                        "range": {
-                            "sheetId": ws.id,
-                            "startColumnIndex": 2,
-                            "endColumnIndex": 3,
-                        },
-                        "cell": {
-                            "userEnteredFormat": {
-                                "backgroundColor": {
-                                    "red": 0.92,
-                                    "green": 1.0,
-                                    "blue": 0.92,
-                                }
-                            }
-                        },
-                        "fields": "userEnteredFormat.backgroundColor",
-                    }
-                },
-                {
-                    "updateDimensionProperties": {
-                        "range": {
-                            "sheetId": ws.id,
-                            "dimension": "COLUMNS",
-                            "startIndex": 2,
-                            "endIndex": 3,
-                        },
-                        "properties": {"pixelSize": 1000},
-                        "fields": "pixelSize",
-                    }
-                },
-            ]
-        )
-
-    if formatting_requests:
-        try:
-            await b_sheet.batch_update({"requests": formatting_requests})
-        except Exception as e:
-            print(f"Error applying batch formatting: {e}")
-
-    # Cleanup stale sheets
-    num_questions = len(questions)
-    for ws_title, ws in ws_map.items():
-        if ws_title.startswith("Вопрос "):
-            try:
-                title_parts = ws_title.split()
-                if len(title_parts) == 2:
-                    q_num = int(title_parts[1])
-                    if q_num > num_questions:
-                        await b_sheet.del_worksheet(ws)
-            except (ValueError, IndexError):
-                pass
-
-
-async def append_answer_to_q_sheet(user, question, answer_text):
-    """Appends an answer to 'Q#' tab."""
-    _, b_sheet = await _ensure_b_client()
-    if not b_sheet:
-        return
-
-    all_questions = db.get_all_questions()
-    q_index = 1
-    for idx, q in enumerate(all_questions):
-        if q["text"] == question["text"]:
-            q_index = idx + 1
-            break
-
-    q_tab_name = f"Вопрос {q_index}"
-    try:
-        ws = await b_sheet.worksheet(q_tab_name)
-    except gspread.exceptions.WorksheetNotFound:
-        ws = await b_sheet.add_worksheet(title=q_tab_name, rows=100, cols=10)
-        await ws.append_row([question["text"]])
-        await ws.append_row(["Имя", "Username", "Ответ"])
-        # Format the new sheet
-        try:
-            await b_sheet.batch_update(
-                {
-                    "requests": [
-                        {
-                            "repeatCell": {
-                                "range": {
-                                    "sheetId": ws.id,
-                                    "startRowIndex": 0,
-                                    "endRowIndex": 1,
-                                    "startColumnIndex": 0,
-                                    "endColumnIndex": 1,
-                                },
-                                "cell": {
-                                    "userEnteredFormat": {"textFormat": {"bold": True}}
-                                },
-                                "fields": "userEnteredFormat.textFormat.bold",
-                            }
-                        },
-                        {
-                            "repeatCell": {
-                                "range": {
-                                    "sheetId": ws.id,
-                                    "startColumnIndex": 2,
-                                    "endColumnIndex": 3,
-                                },
-                                "cell": {
-                                    "userEnteredFormat": {
-                                        "backgroundColor": {
-                                            "red": 0.92,
-                                            "green": 1.0,
-                                            "blue": 0.92,
-                                        }
-                                    }
-                                },
-                                "fields": "userEnteredFormat.backgroundColor",
-                            }
-                        },
-                        {
-                            "updateDimensionProperties": {
-                                "range": {
-                                    "sheetId": ws.id,
-                                    "dimension": "COLUMNS",
-                                    "startIndex": 2,
-                                    "endIndex": 3,
-                                },
-                                "properties": {"pixelSize": 1000},
-                                "fields": "pixelSize",
-                            }
-                        },
-                    ]
-                }
-            )
-        except Exception as e:
-            print(f"Error formatting new worksheet: {e}")
-
-    await ws.append_row(
-        [user["name"], user["username"] if user["username"] else "", answer_text]
+    return Credentials.from_service_account_file(
+        config.GOOGLE_CREDENTIALS_FILE,
+        scopes=["https://www.googleapis.com/auth/spreadsheets"],
     )
 
 
-async def recalculate_top_matches():
-    """Calculates top matches and writes to Spreadsheet C (results spreadsheet)."""
-    _, c_sheet = await _ensure_c_client()
-    if not c_sheet:
-        return
+class ClientManager(gspread_asyncio.ClientManager):
+    async def before_gspread_call(self, method, args, kwargs):
+        pass  # The library's debug logger includes spreadsheet data and request arguments.
 
-    users = db.get_all_users()
-    answers = db.get_all_answers()
+    async def handle_gspread_error(self, error, method, args, kwargs):
+        raise error
 
-    user_answers = {}
-    for a in answers:
-        uid = a["user_id"]
-        if uid not in user_answers:
-            user_answers[uid] = {}
-        user_answers[uid][a["question_text"]] = a["answer_text"]
+    async def handle_requests_error(self, error, method, args, kwargs):
+        raise error
 
-    completed_users = [u for u in users if u.get("status") == "complete"]
-
-    all_user_matches = {u["user_id"]: [] for u in completed_users}
-    filtered_user_matches = {u["user_id"]: [] for u in completed_users}
-
-    all_questions = db.get_all_questions()
-    q_map = {q["text"]: i + 1 for i, q in enumerate(all_questions)}
-
-    for u1, u2 in combinations(completed_users, 2):
-        a1 = user_answers.get(u1["user_id"], {})
-        a2 = user_answers.get(u2["user_id"], {})
-
-        shared_q = set(a1.keys()).intersection(set(a2.keys()))
-        match_count = 0
-        matched_q_indices = []
-        for qtext in shared_q:
-            if a1[qtext] == a2[qtext]:
-                match_count += 1
-                if qtext in q_map:
-                    matched_q_indices.append(str(q_map[qtext]))
-
-        matched_q_indices.sort(key=int)
-        shared_q_str = ", ".join(matched_q_indices)
-        u1_display = f"{u1['name']} (@{u1['username']})"
-        u2_display = f"{u2['name']} (@{u2['username']})"
-
-        all_user_matches[u1["user_id"]].append((u2_display, match_count, shared_q_str))
-        all_user_matches[u2["user_id"]].append((u1_display, match_count, shared_q_str))
-
-        u1_gender, u1_looking = (
-            u1.get("gender", "").lower(),
-            u1.get("looking_for", "").lower(),
-        )
-        u2_gender, u2_looking = (
-            u2.get("gender", "").lower(),
-            u2.get("looking_for", "").lower(),
+    async def request(self, method, spreadsheet_id, *args, **kwargs):
+        if not spreadsheet_id:
+            raise SheetsConfigurationError("Missing spreadsheet ID")
+        client = await self.authorize()
+        # Use the HTTP client to avoid open_by_key's extra metadata request.
+        # The manager still applies the existing 1.1 second rate limit.
+        return await self._call(
+            getattr(client.gc.http_client, method), spreadsheet_id, *args, **kwargs
         )
 
-        match_1_likes_2 = u1_looking == "all" or u1_looking == u2_gender
-        match_2_likes_1 = u2_looking == "all" or u2_looking == u1_gender
 
-        if match_1_likes_2 and match_2_likes_1:
-            filtered_user_matches[u1["user_id"]].append(
-                (u2_display, match_count, shared_q_str)
+@dataclass(frozen=True)
+class Tab:
+    id: int
+    title: str
+    rows: int
+    columns: int
+    index: int = 0
+
+
+def _json_size(value):
+    # requests serializes non-ASCII text as escape sequences by default.
+    return len(json.dumps(value).encode("utf-8"))
+
+
+def batches(units, field, max_bytes, max_operations, **extra):
+    """Pack groups that must execute atomically into bounded request bodies."""
+    envelope = _json_size({field: [], **extra})
+    current = []
+    size = envelope
+    for requests in units:
+        unit_size = sum(_json_size(item) + 2 for item in requests)
+        if envelope + unit_size - 2 > max_bytes or len(requests) > max_operations:
+            raise SheetsConfigurationError(
+                "A Google Sheets request exceeds the batch limits"
             )
-            filtered_user_matches[u2["user_id"]].append(
-                (u1_display, match_count, shared_q_str)
+        if current and (
+            size + unit_size - 2 > max_bytes
+            or len(current) + len(requests) > max_operations
+        ):
+            yield {field: current, **extra}
+            current = []
+            size = envelope
+        current.extend(requests)
+        size += unit_size
+    if current:
+        yield {field: current, **extra}
+
+
+def _cell(value):
+    if value is None or value == "":
+        return {}
+    if isinstance(value, (int, float)):
+        return {"userEnteredValue": {"numberValue": value}}
+    return {"userEnteredValue": {"stringValue": str(value)}}
+
+
+def _update_cells(tab, rows, first=0, end=None, width=None):
+    target = {"sheetId": tab.id, "startRowIndex": first}
+    if end is not None:
+        target["endRowIndex"] = end
+    if width is not None:
+        target["endColumnIndex"] = width
+    return {
+        "updateCells": {"range": target, "rows": rows, "fields": "userEnteredValue"}
+    }
+
+
+def _table_updates(tab, rows, max_bytes):
+    """Replace values, clearing any stale rows in the last request."""
+    page = []
+    first = 0
+    size = (
+        _json_size(_update_cells(tab, [], 0, tab.rows)) + len('{"requests": []}') + 16
+    )
+    for values in rows:
+        row = {"values": [_cell(value) for value in values]}
+        row_size = _json_size(row) + 2
+        if page and size + row_size > max_bytes:
+            yield [_update_cells(tab, page, first, first + len(page))]
+            first += len(page)
+            page = []
+            size = (
+                _json_size(_update_cells(tab, [], first, tab.rows))
+                + len('{"requests": []}')
+                + 16
             )
+        page.append(row)
+        size += row_size
+    yield [_update_cells(tab, page, first)]
 
-    top_matches_summary = []
-    for u in completed_users:
-        uid = u["user_id"]
-        u_display = f"{u['name']} (@{u['username']})"
-        matches = filtered_user_matches[uid]
-        if matches:
-            matches.sort(key=lambda x: x[1], reverse=True)
-            top_match = matches[0]
-            top_matches_summary.append(
-                [u_display, top_match[0], top_match[1], top_match[2]]
-            )
-        else:
-            top_matches_summary.append([u_display, "Нет мэтчей", 0, ""])
 
-    try:
-        ws_summary = await c_sheet.worksheet("Топ мэтчей")
-    except gspread.exceptions.WorksheetNotFound:
-        ws_summary = await c_sheet.add_worksheet(title="Топ мэтчей", rows=100, cols=10)
+def _resize(tab, rows, columns):
+    grid = {"rowCount": max(tab.rows, rows), "columnCount": max(tab.columns, columns)}
+    return {
+        "updateSheetProperties": {
+            "properties": {"sheetId": tab.id, "gridProperties": grid},
+            "fields": "gridProperties.rowCount,gridProperties.columnCount",
+        }
+    }
 
-    summary_header = [
-        ["Пользователь", "Лучший мэтч", "Совпадений", "Совпавшие вопросы"]
-    ]
-    await ws_summary.clear()
-    await ws_summary.update(summary_header + top_matches_summary)
 
-    formatting_requests = [
-        # Bold summary header
+def _rename(tab, title):
+    return {
+        "updateSheetProperties": {
+            "properties": {"sheetId": tab.id, "title": title},
+            "fields": "title",
+        }
+    }
+
+
+def _delete_tab(tab):
+    return {"deleteSheet": {"sheetId": tab.id}}
+
+
+def _header_format(tab, **bounds):
+    return {
+        "repeatCell": {
+            "range": {
+                "sheetId": tab.id,
+                "startRowIndex": 0,
+                "endRowIndex": 1,
+                **bounds,
+            },
+            "cell": {"userEnteredFormat": {"textFormat": {"bold": True}}},
+            "fields": "userEnteredFormat.textFormat.bold",
+        }
+    }
+
+
+def _column_width(tab, start, end, size):
+    return {
+        "updateDimensionProperties": {
+            "range": {
+                "sheetId": tab.id,
+                "dimension": "COLUMNS",
+                "startIndex": start,
+                "endIndex": end,
+            },
+            "properties": {"pixelSize": size},
+            "fields": "pixelSize",
+        }
+    }
+
+
+def _question_format(tab):
+    return [
+        _header_format(tab, startColumnIndex=0, endColumnIndex=1),
         {
             "repeatCell": {
                 "range": {
-                    "sheetId": ws_summary.id,
-                    "startRowIndex": 0,
-                    "endRowIndex": 1,
+                    "sheetId": tab.id,
+                    "startColumnIndex": 2,
+                    "endColumnIndex": 3,
                 },
-                "cell": {"userEnteredFormat": {"textFormat": {"bold": True}}},
-                "fields": "userEnteredFormat.textFormat.bold",
+                "cell": {
+                    "userEnteredFormat": {
+                        "backgroundColor": {"red": 0.92, "green": 1, "blue": 0.92}
+                    }
+                },
+                "fields": "userEnteredFormat.backgroundColor",
             }
         },
-        # Wide columns for names in summary
-        {
-            "updateDimensionProperties": {
-                "range": {
-                    "sheetId": ws_summary.id,
-                    "dimension": "COLUMNS",
-                    "startIndex": 0,
-                    "endIndex": 2,
-                },
-                "properties": {"pixelSize": 250},
-                "fields": "pixelSize",
-            }
-        },
+        _column_width(tab, 2, 3, 1000),
     ]
 
-    for u in completed_users:
-        uid = u["user_id"]
-        sheet_name = f"Топ {u['name']}"[:100]
+
+def _result_format(tab):
+    return [
+        _header_format(tab),
+        _column_width(tab, 0, 2 if tab.title == SUMMARY else 1, 250),
+    ]
+
+
+def _question_tabs(tabs):
+    return [
+        title
+        for title in tabs
+        if QUESTION_TAB.fullmatch(title) or MOVING_TAB.fullmatch(title)
+    ]
+
+
+def _heading(rows):
+    return str(rows[0][0]) if rows and rows[0] else ""
+
+
+def _question_sources(texts, values):
+    """Match existing tabs to new positions, preferring the question text over the title."""
+    chosen = {}
+    available = set(values)
+    positions = {f"Вопрос {index}": text for index, text in enumerate(texts, 1)}
+    by_header = defaultdict(list)
+
+    for title, text in positions.items():
+        if title in available and _heading(values[title]) == text:
+            chosen[title] = title
+            available.remove(title)
+    for title, rows in values.items():
+        if title in available:
+            by_header[_heading(rows)].append(title)
+    for title, text in positions.items():
+        if title not in chosen and by_header[text]:
+            source = by_header[text].pop(0)
+            chosen[title] = source
+            available.remove(source)
+    for title in positions:
+        if title not in chosen and title in available:
+            # The old importer retained rows in place when an admin replaced a question.
+            chosen[title] = title
+            available.remove(title)
+    return chosen, available
+
+
+def _personal_titles(users):
+    titles = {}
+    seen = {SUMMARY}
+    for user in users:
+        if user["status"] != "complete":
+            continue
+        base = f"Топ {user['name']}"
+        title = base[:100]
+        if title in seen:
+            suffix = f" ({user['user_id']})"
+            title = base[: 100 - len(suffix)] + suffix
+            while title in seen:
+                suffix += "_"
+                title = base[: 100 - len(suffix)] + suffix
+        titles[user["user_id"]] = title
+        seen.add(title)
+    return titles
+
+
+def _remove_rows(tab, indices):
+    """Delete ranges from bottom to top so each original index stays valid."""
+    if not indices:
+        return
+    ordered = sorted(set(indices), reverse=True)
+    start, end = ordered[0], ordered[0] + 1
+    for index in ordered[1:]:
+        if index + 1 != start:
+            yield _delete_rows(tab, start, end)
+            end = index + 1
+        start = index
+    yield _delete_rows(tab, start, end)
+
+
+def _delete_rows(tab, start, end):
+    return {
+        "deleteDimension": {
+            "range": {
+                "sheetId": tab.id,
+                "dimension": "ROWS",
+                "startIndex": start,
+                "endIndex": end,
+            }
+        }
+    }
+
+
+class GoogleSheets:
+    def __init__(
+        self,
+        *,
+        spreadsheet_a=config.SPREADSHEET_A_ID,
+        spreadsheet_b=config.SPREADSHEET_B_ID,
+        spreadsheet_c=config.SPREADSHEET_C_ID,
+        call=None,
+        metadata_ttl=config.GOOGLE_METADATA_TTL,
+        max_bytes=config.GOOGLE_BATCH_MAX_BYTES,
+        max_operations=config.GOOGLE_BATCH_MAX_OPERATIONS,
+    ):
+        self.a, self.b, self.c = spreadsheet_a, spreadsheet_b, spreadsheet_c
+        self.call = (
+            call
+            or ClientManager(get_creds, gspread_timeout=config.GOOGLE_TIMEOUT).request
+        )
+        self.metadata_ttl = metadata_ttl
+        self.max_bytes = max_bytes
+        self.max_operations = max_operations
+        self._metadata = {}
+
+    async def _call(self, method, spreadsheet, *args, **kwargs):
         try:
-            ws_user = await c_sheet.worksheet(sheet_name)
-        except gspread.exceptions.WorksheetNotFound:
-            ws_user = await c_sheet.add_worksheet(title=sheet_name, rows=100, cols=10)
+            return await self.call(method, spreadsheet, *args, **kwargs)
+        except Exception as error:
+            self._metadata.pop(spreadsheet, None)
+            if isinstance(error, APIError) and error.response.status_code == 400:
+                message = error.error.get("message", "").lower()
+                if any(
+                    fragment in message
+                    for fragment in (
+                        "no grid with id",
+                        "no sheet with id",
+                        "exceeds grid limits",
+                        "unable to parse range",
+                        "already exists",
+                        "invalid sheet id",
+                    )
+                ):
+                    raise StaleMetadata() from error
+            raise
 
-        user_header = [["Мэтч", "Совпадений", "Совпавшие вопросы"]]
-        matches = all_user_matches[uid]
-        matches.sort(key=lambda x: x[1], reverse=True)
-        matches_rows = [[m[0], m[1], m[2]] for m in matches]
+    async def _tabs(self, spreadsheet, *, refresh=False):
+        cached = self._metadata.get(spreadsheet)
+        if not refresh and cached and time.monotonic() < cached[0]:
+            return cached[1]
+        response = await self._call(
+            "fetch_sheet_metadata",
+            spreadsheet,
+            params={
+                "fields": "spreadsheetId,sheets(properties(sheetId,title,index,gridProperties(rowCount,columnCount)))"
+            },
+        )
+        tabs = {}
+        for sheet in response.get("sheets", []):
+            properties = sheet["properties"]
+            grid = properties.get("gridProperties")
+            if grid:
+                tab = Tab(
+                    properties["sheetId"],
+                    properties["title"],
+                    grid["rowCount"],
+                    grid["columnCount"],
+                    properties.get("index", 0),
+                )
+                tabs[tab.title] = tab
+        self._metadata[spreadsheet] = (time.monotonic() + self.metadata_ttl, tabs)
+        return tabs
 
-        await ws_user.clear()
-        await ws_user.update(user_header + matches_rows)
+    async def _write(
+        self, spreadsheet, units, *, method="batch_update", field="requests", **extra
+    ):
+        bodies = batches(units, field, self.max_bytes, self.max_operations, **extra)
+        while body := await asyncio.to_thread(next, bodies, None):
+            await self._call(method, spreadsheet, body=body)
 
-        # Add formatting for the individual sheet
-        formatting_requests.extend(
-            [
-                {
-                    "repeatCell": {
-                        "range": {
-                            "sheetId": ws_user.id,
-                            "startRowIndex": 0,
-                            "endRowIndex": 1,
-                        },
-                        "cell": {"userEnteredFormat": {"textFormat": {"bold": True}}},
-                        "fields": "userEnteredFormat.textFormat.bold",
+    async def _read(self, spreadsheet, titles, cells):
+        values = {}
+        groups = []
+        size = 0
+        tabs = self._metadata[spreadsheet][1]
+        for title in titles:
+            tab = tabs[title]
+            bounds = cells
+            if tab.columns < 3 and cells in ("A:C", "A1:C2"):
+                end = "AB"[tab.columns - 1]
+                bounds = f"A:{end}" if cells == "A:C" else f"A1:{end}{min(2, tab.rows)}"
+            elif tab.rows < 2 and cells == "A1:C2":
+                bounds = "A1:C1"
+            a1 = absolute_range_name(title, bounds)
+            cost = len(quote(a1, safe="")) + len("&ranges=")
+            if groups and (len(groups) >= self.max_operations or size + cost > 7000):
+                await self._read_group(spreadsheet, groups, values)
+                groups, size = [], 0
+            groups.append((title, a1))
+            size += cost
+        if groups:
+            await self._read_group(spreadsheet, groups, values)
+        return values
+
+    async def _read_group(self, spreadsheet, groups, values):
+        result = await self._call(
+            "values_batch_get", spreadsheet, [a1 for _, a1 in groups]
+        )
+        for (title, _), item in zip(groups, result["valueRanges"], strict=True):
+            values[title] = item.get("values", [])
+
+    async def _ensure_tabs(self, spreadsheet, tabs, plans):
+        """Create and format missing tabs, using explicit IDs inside atomic requests."""
+        used_ids = {tab.id for tab in tabs.values()}
+        new = {}
+        requests = []
+        next_id = max(used_ids, default=0) + 1
+        for title, rows, columns, formatter in plans:
+            if title in tabs or title in new:
+                continue
+            while next_id in used_ids or next_id > 2147483647:
+                next_id = next_id % 2147483647 + 1
+            tab = Tab(next_id, title, rows, columns)
+            new[title] = tab
+            used_ids.add(next_id)
+            next_id += 1
+            add = {
+                "addSheet": {
+                    "properties": {
+                        "title": title,
+                        "sheetId": tab.id,
+                        "gridProperties": {"rowCount": rows, "columnCount": columns},
                     }
-                },
-                {
-                    "updateDimensionProperties": {
-                        "range": {
-                            "sheetId": ws_user.id,
-                            "dimension": "COLUMNS",
-                            "startIndex": 0,
-                            "endIndex": 1,
-                        },
-                        "properties": {"pixelSize": 250},
-                        "fields": "pixelSize",
-                    }
-                },
+                }
+            }
+            requests.append([add, *(formatter(tab) if formatter else [])])
+        if requests:
+            await self._write(spreadsheet, requests)
+            tabs = {**tabs, **new}
+            self._metadata[spreadsheet] = (time.monotonic() + self.metadata_ttl, tabs)
+        return tabs
+
+    async def sync_questions(self):
+        tabs = await self._tabs(self.a, refresh=True)
+        if not tabs:
+            return []
+        first = min(tabs.values(), key=lambda tab: tab.index)
+        result = await self._call(
+            "values_get", self.a, absolute_range_name(first.title)
+        )
+        rows = result.get("values", [])
+        if not rows:
+            return []
+        keys = rows[0]
+        if len(set(keys)) != len(keys):
+            raise SheetsConfigurationError("Duplicate question headers")
+        questions = {}
+        for row in rows[1:]:
+            record = dict(
+                zip(keys, numericise_all(row, empty2zero=False, default_blank=""))
+            )
+            text = record.get("Question_Text")
+            if text:
+                questions[str(text)] = [
+                    str(value).strip()
+                    for key, value in record.items()
+                    if key.startswith("Option_") and value and str(value).strip()
+                ]
+        return [
+            {"text": text, "options": options} for text, options in questions.items()
+        ]
+
+    async def sync_answers(self, questions):
+        """Read all available question tabs and return the rows in question order."""
+        tabs = await self._tabs(self.b, refresh=True)
+        rows = await self._read(self.b, _question_tabs(tabs), "A:C")
+        texts = [q["text"] for q in questions]
+        chosen, _ = _question_sources(texts, rows)
+        return [
+            {
+                "name": str(row[0]).strip(),
+                "question_text": text,
+                "answer_text": str(row[2]).strip(),
+            }
+            for index, text in enumerate(texts, 1)
+            for row in rows.get(chosen.get(f"Вопрос {index}"), [])[2:]
+            if len(row) >= 3 and str(row[0]).strip() and str(row[2]).strip()
+        ]
+
+    async def ensure_question_sheets(self, questions):
+        tabs = await self._tabs(self.b)
+        question_tabs = _question_tabs(tabs)
+        headers = await self._read(self.b, question_tabs, "A1:C2")
+        chosen, available = _question_sources((q.text for q in questions), headers)
+
+        # Using the question's header lets answers travel with their question when A is reordered.
+        # A retry recognizes tabs that had already been moved to their temporary titles.
+        moving = [
+            (tabs[source], title) for title, source in chosen.items() if title != source
+        ]
+        staged = [
+            [_rename(tab, f"__matchmaker_move_{tab.id}")]
+            for tab, _ in moving
+            if not MOVING_TAB.fullmatch(tab.title)
+        ]
+        if len(available) == len(tabs) and available:
+            tabs = await self._ensure_tabs(self.b, tabs, [(ROSTER, 100, 10, None)])
+        structure = (
+            staged
+            + [
+                [_delete_tab(tabs[title])]
+                for title in question_tabs
+                if title in available
             ]
+            + [[_rename(tab, title)] for tab, title in moving]
+        )
+        if structure:
+            await self._write(self.b, structure)
+            removed = available | {tab.title for tab, _ in moving}
+            tabs = {title: tab for title, tab in tabs.items() if title not in removed}
+            tabs.update((title, replace(tab, title=title)) for tab, title in moving)
+            self._metadata[self.b] = (time.monotonic() + self.metadata_ttl, tabs)
+
+        plans = [
+            (f"Вопрос {index}", 100, 3, _question_format)
+            for index in range(1, len(questions) + 1)
+        ]
+        tabs = await self._ensure_tabs(self.b, tabs, plans)
+        resize = []
+        headers_to_write = []
+        for index, question in enumerate(questions, 1):
+            title = f"Вопрос {index}"
+            current = headers.get(chosen.get(title), [])
+            if (
+                _heading(current) != question.text
+                or len(current) < 2
+                or current[1] != QUESTION_HEADER
+            ):
+                tab = tabs[title]
+                if tab.columns < 3 or tab.rows < 2:
+                    resize.append([_resize(tab, 2, 3)])
+                    tabs[title] = replace(
+                        tab, rows=max(2, tab.rows), columns=max(3, tab.columns)
+                    )
+                headers_to_write.append(
+                    [
+                        {
+                            "range": absolute_range_name(title, "A1:C2"),
+                            "values": [[question.text], QUESTION_HEADER],
+                        }
+                    ]
+                )
+        if resize:
+            await self._write(self.b, resize)
+        await self._write(
+            self.b,
+            headers_to_write,
+            method="values_batch_update",
+            field="data",
+            valueInputOption="RAW",
+        )
+        return tabs
+
+    async def upsert_answers(self, questions, exports):
+        if not exports:
+            return
+        positions = {
+            question.text: f"Вопрос {index}"
+            for index, question in enumerate(questions, 1)
+        }
+        groups = defaultdict(list)
+        for text, name, username, answer in exports:
+            groups[positions[text]].append((text, name, username, answer))
+        tabs = await self._tabs(self.b)
+        rows = await self._read(
+            self.b, (title for title in groups if title in tabs), "A:C"
+        )
+        if any(
+            _heading(rows.get(title, [])) != exports[0][0]
+            for title, exports in groups.items()
+        ):
+            tabs = await self.ensure_question_sheets(questions)
+            rows = await self._read(self.b, groups, "A:C")
+
+        def plan():
+            updates, duplicates = [], []
+            for title, items in groups.items():
+                tab = tabs[title]
+                existing = rows[title]
+                if _heading(existing) != items[0][0]:
+                    raise StaleMetadata()
+                by_name = defaultdict(list)
+                for index, row in enumerate(existing[2:], 2):
+                    if row and row[0]:
+                        by_name[str(row[0]).strip()].append(index)
+                next_row = max(2, len(existing))
+                changes = []
+                redundant = []
+                for _, name, username, answer in items:
+                    matches = by_name[name]
+                    if matches:
+                        index, *extra = matches
+                        redundant.extend(extra)
+                    else:
+                        index = next_row
+                        next_row += 1
+                    data = [name, username or "", answer]
+                    if (
+                        index >= len(existing)
+                        or data != (existing[index] + ["", "", ""])[:3]
+                    ):
+                        changes.append(
+                            [
+                                _update_cells(
+                                    tab,
+                                    [{"values": [_cell(v) for v in data]}],
+                                    index,
+                                    index + 1,
+                                    3,
+                                )
+                            ]
+                        )
+                if next_row > tab.rows:
+                    updates.append([_resize(tab, max(next_row, tab.rows + 50), 3)])
+                updates.extend(changes)
+                duplicates.extend(
+                    [absolute_range_name(title, f"A{index + 1}:C{index + 1}")]
+                    for index in redundant
+                )
+            return updates, duplicates
+
+        updates, duplicates = await asyncio.to_thread(plan)
+        await self._write(self.b, updates)
+        await self._write(
+            self.b, duplicates, method="values_batch_clear", field="ranges"
+        )
+        if any("updateSheetProperties" in unit[0] for unit in updates):
+            self._metadata.pop(self.b, None)
+
+    async def _write_tables(self, spreadsheet, tables, formatter=None):
+        tabs = await self._tabs(spreadsheet)
+        tabs = await self._ensure_tabs(
+            spreadsheet,
+            tabs,
+            [
+                (title, max(100, len(rows)), 10, formatter)
+                for title, rows in tables.items()
+            ],
         )
 
-    if formatting_requests:
-        try:
-            await c_sheet.batch_update({"requests": formatting_requests})
-        except Exception as e:
-            print(f"Error applying formatting to Spreadsheet C: {e}")
-
-
-async def clear_user_from_sheets(user):
-    """Removes user from all rosters and deletes their individual top matches sheet."""
-    _, b_sheet = await _ensure_b_client()
-    if not b_sheet:
-        return
-
-    await update_user_roster()
-
-    try:
-        _, c_sheet = await _ensure_c_client()
-        if c_sheet:
-            sheet_name = f"Топ {user['name']}"[:100]
-            ws_user = await c_sheet.worksheet(sheet_name)
-            await c_sheet.del_worksheet(ws_user)
-    except gspread.exceptions.WorksheetNotFound:
-        pass
-    except Exception as e:
-        print(f"Error deleting user sheet: {e}")
-
-    await recalculate_top_matches()
-
-    # Remove user from all question sheets in Spreadsheet B
-    name = user.get("name")
-    if name:
-        worksheets = await b_sheet.worksheets()
-        for ws in worksheets:
-            if ws.title.startswith("Вопрос"):
-                try:
-                    # Use findall to handle potential duplicate rows and specify column 1 (Name)
-                    cells = await ws.findall(name, in_col=1)
-                    if cells:
-                        # Sort row indices in descending order to maintain valid indices while deleting
-                        rows_to_delete = sorted(
-                            list(set(c.row for c in cells)), reverse=True
+        def structural_updates():
+            for title, rows in tables.items():
+                tab = tabs[title]
+                width = len(rows[0])
+                if tab.rows < len(rows) or tab.columns < width:
+                    yield [
+                        _resize(
+                            tab,
+                            max(len(rows), tab.rows + 25)
+                            if len(rows) > tab.rows
+                            else tab.rows,
+                            width,
                         )
-                        for row_idx in rows_to_delete:
-                            await ws.delete_rows(row_idx)
-                except Exception as e:
-                    print(f"Error removing user '{name}' from {ws.title}: {e}")
+                    ]
+
+        resize = list(structural_updates())
+        if resize:
+            await self._write(spreadsheet, resize)
+            self._metadata.pop(spreadsheet, None)
+        await self._write(
+            spreadsheet,
+            (
+                unit
+                for title, rows in tables.items()
+                for unit in _table_updates(tabs[title], rows, self.max_bytes)
+            ),
+        )
+
+    async def update_user_roster(self, users):
+        fields = ("user_id", "name", "username", "gender", "looking_for", "status")
+        rows = [ROSTER_HEADER, *[[user[key] for key in fields] for user in users]]
+        await self._write_tables(self.b, {ROSTER: rows})
+
+    async def publish_matches(self, tables):
+        await self._write_tables(self.c, tables, _result_format)
+
+    async def clear_users_from_sheets(self, deleted_users, active_users):
+        names = {user["name"] for user in deleted_users if user["name"]}
+        if not names:
+            return
+        tabs = await self._tabs(self.b)
+        rows = await self._read(self.b, _question_tabs(tabs), "A:A")
+
+        def plan():
+            for title, values in rows.items():
+                matches = [
+                    index
+                    for index, value in enumerate(values[2:], 2)
+                    if value and str(value[0]).strip() in names
+                ]
+                yield from ([request] for request in _remove_rows(tabs[title], matches))
+
+        try:
+            await self._write(self.b, plan())
+        finally:
+            self._metadata.pop(self.b, None)
+
+        current = {*_personal_titles(active_users).values(), SUMMARY}
+        candidates = {f"Топ {name}"[:100] for name in names}
+        candidates.update(
+            f"Топ {user['name']}"[: 100 - len(f" ({user['user_id']})")]
+            + f" ({user['user_id']})"
+            for user in deleted_users
+            if user["name"]
+        )
+        tabs = await self._tabs(self.c)
+        targets = [
+            tab
+            for title, tab in tabs.items()
+            if title in candidates and title not in current
+        ]
+        if len(targets) == len(tabs) and targets:
+            tabs = await self._ensure_tabs(
+                self.c, tabs, [(SUMMARY, 100, 10, _result_format)]
+            )
+        if targets:
+            await self._write(self.c, ([_delete_tab(tab)] for tab in targets))
+            self._metadata.pop(self.c, None)
+
+
+def match_tables(users, summary, personal):
+    titles = _personal_titles(users)
+    tables = {SUMMARY: [SUMMARY_HEADER, *summary]}
+    tables.update(
+        (
+            titles[uid],
+            [PERSONAL_HEADER, *(match.spreadsheet_row() for match in matches)],
+        )
+        for uid, matches in personal.items()
+    )
+    return tables

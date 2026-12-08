@@ -8,7 +8,7 @@ A Telegram matchmaking bot (Russian-language UI) built with **aiogram 3** and ba
 - Questionnaire-based matching: users answer a set of questions synced from Google Sheets
 - Pairwise match scoring based on compatible answers
 - Admin controls: sync questions, reset users, manage admins
-- Results mirrored to Google Sheets in real time
+- The background worker mirrors profiles, answers, and match results to Google Sheets
 
 ## Prerequisites
 
@@ -88,7 +88,10 @@ User statuses progress through: `pending` → `registering` → `answering` → 
 
 | Command | Description |
 |---|---|
-| `/update` | Sync questions & answers from Sheets, recalculate matches |
+| `/update` | Import questions and answers from Sheets, then publish results |
+| `/sync` | Force a full match recalculation and publish results |
+| `/unlock` | Unlock the next question and notify users who can answer it |
+| `/lock` | Lock all questions |
 | `/reset_user <@username\|id>` | Remove a user from DB and Sheets, recalculate matches |
 | `/add_admin <user_id> <username>` | Grant admin privileges to a user |
 | `/list_admins` | List all current admins |
@@ -97,21 +100,49 @@ User statuses progress through: `pending` → `registering` → `answering` → 
 
 | File | Role |
 |---|---|
-| `bot.py` | Entry point: initializes DB, seeds admin, starts polling |
-| `database.py` | All SQLite access via a `get_db()` context manager |
-| `google_sheets.py` | All gspread operations; writes run via `asyncio.to_thread` |
-| `handlers.py` | Single aiogram `Router` with all user-facing and admin commands |
-| `states.py` | FSM state groups: `RegistrationStates` and `AnsweringStates` |
+| `bot.py` | Opens SQLite, starts the worker, and polls Telegram |
+| `database.py` | Manages SQLite, migrations, the question cache, and the persistent queue |
+| `handlers.py` | Handles Telegram commands, registration, and the questionnaire |
+| `matching.py` | Scores user pairs and sorts the results |
+| `google_sheets.py` | Batches reads and writes and caches sheet metadata |
+| `sync_worker.py` | Replays queued operations and publishes the latest data |
+| `config.py` | Reads configuration from the environment |
+| `update_tops.py` | Queues a full recalculation and can run the worker when the bot is offline |
+
+## Upgrades and synchronization
+
+Keep the existing `matchmaking.db` and install the new dependencies before starting the bot.
+The bot upgrades the SQLite schema on startup.
+The bot stores accepted answers and their synchronization jobs in the same transaction.
+The worker resumes unfinished jobs after a process restart.
+
+SQLite uses WAL, `synchronous=NORMAL`, and a five-second busy timeout.
+WAL with `NORMAL` protects consistency but may lose recent commits after a power failure.
+
+`/update` imports administrator edits to questions and answers.
+A local answer awaiting export takes precedence over its copy in Sheets.
+Question tabs follow the order in Spreadsheet A and keep their answers when the questions move.
+The summary uses mutual preferences, while personal sheets include all completed participants.
+
+The worker updates existing answer rows by the participant's registration name.
+The worker honors Google's request pacing and retries temporary failures with backoff.
+Permanent failures stay in the queue.
+After correcting the error, run `python update_tops.py --retry-failed` to queue those jobs again.
+
+The default request limits are 1,500,000 bytes and 100 operations per batch.
+Set `GOOGLE_BATCH_MAX_BYTES` and `GOOGLE_BATCH_MAX_OPERATIONS` to tune them.
+Allow at least four operations per batch so a question tab can be created with formatting.
+`GOOGLE_METADATA_TTL` and `GOOGLE_TIMEOUT` use seconds.
+`DB_FILE` defaults to `matchmaking.db`.
 
 ## Development
 
-```bash
-# Lint and auto-fix
-ruff check --fix .
-ruff format .
+The tests use temporary SQLite files and simulated Telegram and Google Sheets calls.
 
-# Run all pre-commit hooks
-pre-commit run --all-files
+```bash
+python -m unittest discover -s tests -v
+ruff check --target-version py310 .
+ruff format --check --target-version py310 .
 ```
 
 ## License

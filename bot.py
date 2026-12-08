@@ -1,35 +1,45 @@
 import asyncio
-import os
 import logging
+
 from aiogram import Bot, Dispatcher
-from aiogram.fsm.storage.memory import MemoryStorage
-from dotenv import load_dotenv
+from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
 
-import database as db
+import config
 import handlers
-
-load_dotenv()
-
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-INITIAL_ADMIN_ID = os.getenv("INITIAL_ADMIN_ID")
-INITIAL_ADMIN_USERNAME = os.getenv("INITIAL_ADMIN_USERNAME")
+from database import database
+from google_sheets import GoogleSheets
+from sync_worker import SyncWorker, worker_lock
 
 
 async def main():
     logging.basicConfig(level=logging.INFO)
+    with worker_lock(database.path) as acquired:
+        if not acquired:
+            raise SystemExit("Another instance is running for this database.")
+        await database.open()
+        try:
+            if config.INITIAL_ADMIN_ID and config.INITIAL_ADMIN_USERNAME:
+                await database.add_admin(
+                    int(config.INITIAL_ADMIN_ID), config.INITIAL_ADMIN_USERNAME
+                )
 
-    # Initialize DB
-    db.init_db()
-    if INITIAL_ADMIN_ID and INITIAL_ADMIN_USERNAME:
-        db.add_admin(int(INITIAL_ADMIN_ID), INITIAL_ADMIN_USERNAME)
-
-    bot = Bot(token=BOT_TOKEN)
-    dp = Dispatcher(storage=MemoryStorage())
-
-    dp.include_router(handlers.router)
-
-    await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
+            async with Bot(token=config.BOT_TOKEN) as bot:
+                dp = Dispatcher(
+                    storage=MemoryStorage(), events_isolation=SimpleEventIsolation()
+                )
+                dp.include_router(handlers.router)
+                sync_worker = SyncWorker(database, GoogleSheets())
+                worker_task = asyncio.create_task(sync_worker.run())
+                try:
+                    await bot.delete_webhook(drop_pending_updates=False)
+                    await dp.start_polling(
+                        bot, sync_worker=sync_worker, close_bot_session=False
+                    )
+                finally:
+                    sync_worker.stop()
+                    await worker_task
+        finally:
+            await database.close()
 
 
 if __name__ == "__main__":

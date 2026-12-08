@@ -1,10 +1,12 @@
 import copy
 import re
+import tempfile
 import unittest
+from pathlib import Path
 
 import requests
 
-from database import Question
+from database import AnswerExport, Database, Question
 from google_sheets import (
     PERSONAL_HEADER,
     QUESTION_HEADER,
@@ -14,6 +16,7 @@ from google_sheets import (
     batches,
 )
 from google_sheets import _json_size as size
+from sync_worker import SyncWorker
 
 
 class FakeSheets:
@@ -21,6 +24,7 @@ class FakeSheets:
         self.books = {"A": {}, "B": {}, "C": {}}
         self.calls = []
         self.timeout_after = None
+        self.before_replace = None
 
     def tab(self, book, title, values, rows=100, columns=10):
         sheet_id = max(self.books[book], default=0) + 1
@@ -87,8 +91,11 @@ class FakeSheets:
                 row = int(re.search(r"\d+", bounds)[0]) - 1
                 self.values(book, title.strip("'"))[row][:3] = ["", "", ""]
         elif method == "batch_update":
+            replies = []
             for request in body["requests"]:
                 kind, item = next(iter(request.items()))
+                reply = {}
+                replies.append(reply)
                 if kind == "addSheet":
                     props = item["properties"]
                     self.assert_unique(tabs, props["title"])
@@ -118,11 +125,21 @@ class FakeSheets:
                     tab[1] -= end - start
                 elif kind == "updateCells":
                     self._update(tabs, item)
+                elif kind == "findReplace":
+                    target = item["range"]
+                    row = tabs[target["sheetId"]][3][target["startRowIndex"]]
+                    if self.before_replace:
+                        row[2] = self.before_replace
+                        self.before_replace = None
+                    if row[2] == item["find"]:
+                        row[2] = item["replacement"]
+                        reply["findReplace"] = {"occurrencesChanged": 1}
             if self.timeout_after and any(
                 self.timeout_after in request for request in body["requests"]
             ):
                 self.timeout_after = None
                 raise requests.ReadTimeout("fake ambiguous response with personal data")
+            return {"replies": replies}
         else:
             raise AssertionError(method)
         return {}
@@ -177,13 +194,17 @@ class GoogleSheetsTest(unittest.IsolatedAsyncioTestCase):
         )
         self.fake.timeout_after = "updateCells"
         q = Question("Q", ("new",), True)
+        exports = [
+            AnswerExport(1, "Q", "Name", "newUser"),
+            AnswerExport(2, "Q", "Third", None),
+        ]
+
+        async def reconcile(observations):
+            return {key: "new" for key in observations}
+
         with self.assertRaises(requests.ReadTimeout):
-            await self.sheets.upsert_answers(
-                [q], [("Q", "Name", "newUser", "new"), ("Q", "Third", None, "new")]
-            )
-        await self.sheets.upsert_answers(
-            [q], [("Q", "Name", "newUser", "new"), ("Q", "Third", None, "new")]
-        )
+            await self.sheets.upsert_answers([q], exports, reconcile=reconcile)
+        await self.sheets.upsert_answers([q], exports, reconcile=reconcile)
         data = [row for row in self.fake.values("B", "Вопрос 1")[2:] if row and row[0]]
         self.assertEqual(
             data,
@@ -304,3 +325,103 @@ class GoogleSheetsTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             all(size(body) <= 450 and len(body["requests"]) <= 3 for body in bodies)
         )
+
+
+class AnswerConflictTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.db = Database(Path(directory.name) / "matchmaking.db")
+        await self.db.open()
+        self.addAsyncCleanup(self.db.close)
+        self.fake = FakeSheets()
+        self.fake.tab(
+            "A",
+            "Questions",
+            [
+                ["Question_Text", "Option_1", "Option_2", "Option_3"],
+                ["Q", "Old", "Bot", "Newest"],
+            ],
+        )
+        self.fake.tab("B", "Вопрос 1", [["Q"], QUESTION_HEADER, ["Name", "", "Old"]])
+        sheets = GoogleSheets(
+            spreadsheet_a="A", spreadsheet_b="B", spreadsheet_c="C", call=self.fake.call
+        )
+        self.worker = SyncWorker(self.db, sheets)
+        self.questions = [{"text": "Q", "options": ["Old", "Bot", "Newest"]}]
+        await self.db.import_sheets(self.questions, [])
+        await self.db.unlock_next_question()
+        await self.db.register_user(7, None)
+        await self.db.set_name(7, "Name", None)
+        await self.db.set_gender(7, "male")
+        await self.db.set_looking_for(7, "all")
+        await self.db.import_sheets(
+            self.questions,
+            [{"name": "Name", "question_text": "Q", "answer_text": "Old"}],
+        )
+        async with self.db.get_db(write=True) as conn:
+            await conn.execute("DELETE FROM sync_jobs")
+        self.version = (await self.db.question_catalog()).version
+
+    @property
+    def sheet_row(self):
+        return self.fake.values("B", "Вопрос 1")[2]
+
+    async def save(self, value):
+        self.assertTrue(
+            await self.db.save_answer_and_enqueue_sync(
+                7, "Q", value, catalog_version=self.version
+            )
+        )
+
+    async def run_answer_jobs_again(self):
+        async with self.db.get_db(write=True) as conn:
+            await conn.execute(
+                "UPDATE sync_jobs SET available_at = 0 WHERE job_type = 'sync_answer'"
+            )
+        self.assertTrue(await self.worker.run_once())
+
+    async def assert_answers(self, value):
+        self.assertEqual(await self.db.get_user_answers(7), {"Q": value})
+        self.assertEqual(self.sheet_row[2], value)
+
+    async def test_admin_edit_survives_import_and_queued_export(self):
+        await self.save("Bot")
+        self.sheet_row[2] = "Admin"
+        _, count, _ = await self.worker.import_from_sheets()
+        self.assertEqual(count, 1)
+        await self.assert_answers("Admin")
+        await self.run_answer_jobs_again()
+        await self.assert_answers("Admin")
+        async with self.db.get_db() as conn:
+            rows = await conn.execute_fetchall(
+                "SELECT superseded_answer FROM answer_sheet_state"
+            )
+        self.assertEqual([row[0] for row in rows], ["Bot"])
+
+    async def test_import_does_not_restore_an_unchanged_sheet_copy(self):
+        await self.save("Bot")
+        _, count, _ = await self.worker.import_from_sheets()
+        self.assertEqual(count, 0)
+        self.assertEqual(await self.db.get_user_answers(7), {"Q": "Bot"})
+        await self.run_answer_jobs_again()
+        await self.assert_answers("Bot")
+
+    async def test_admin_edit_between_read_and_write_is_adopted_silently(self):
+        await self.save("Bot")
+        self.fake.before_replace = "Admin"
+        with self.assertNoLogs("sync_worker", level="WARNING"):
+            await self.run_answer_jobs_again()
+            self.assertEqual(self.sheet_row[2], "Admin")
+            await self.run_answer_jobs_again()
+        await self.assert_answers("Admin")
+
+    async def test_bot_write_before_timeout_is_not_mistaken_for_admin_edit(self):
+        await self.save("Bot")
+        self.fake.timeout_after = "findReplace"
+        with self.assertLogs("sync_worker", level="WARNING"):
+            await self.run_answer_jobs_again()
+        self.assertEqual(self.sheet_row[2], "Bot")
+        await self.save("Newest")
+        await self.run_answer_jobs_again()
+        await self.assert_answers("Newest")

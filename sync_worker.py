@@ -16,7 +16,7 @@ from gspread.exceptions import APIError
 
 import config
 import matching
-from google_sheets import StaleMetadata, match_tables
+from google_sheets import AnswerChanged, StaleMetadata, match_tables
 
 logger = logging.getLogger(__name__)
 RETRY_DELAYS = (2, 4, 8, 16, 32, 60, 120, 240, 300)
@@ -197,7 +197,14 @@ class SyncWorker:
             )
             exports = await self.db.get_answer_exports(keys)
             questions = (await self.db.question_catalog()).all
-            await self.sheets.upsert_answers(questions, exports)
+            if exports:
+                try:
+                    written = await self.sheets.upsert_answers(
+                        questions, exports, reconcile=self.db.prepare_answer_exports
+                    )
+                except AnswerChanged:
+                    return False
+                await self.db.confirm_answer_exports(written)
         elif kind == "sync_roster":
             if any(job.payload.get("ensure_questions") for job in jobs):
                 await self.sheets.ensure_question_sheets(
@@ -239,8 +246,8 @@ class SyncWorker:
             if not questions:
                 return 0, 0, ()
             answers = await self.sheets.sync_answers(questions)
-            ids = await self.db.import_sheets(questions, answers)
-            return len(questions), len(answers), ids
+            ids, imported = await self.db.import_sheets(questions, answers)
+            return len(questions), imported, ids
 
     async def wait_for(self, ids, timeout=30):
         deadline = time.monotonic() + timeout

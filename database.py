@@ -55,6 +55,28 @@ WHERE answers.answer_text IS NOT excluded.answer_text
 """
 
 
+SAVE_SHEET_STATE = """
+INSERT INTO answer_sheet_state (user_id, question_text, confirmed_answer, attempts, superseded_answer)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT (user_id, question_text) DO UPDATE SET
+    confirmed_answer = excluded.confirmed_answer,
+    attempts = excluded.attempts,
+    superseded_answer = COALESCE(excluded.superseded_answer, answer_sheet_state.superseded_answer)
+"""
+
+
+@dataclass(frozen=True)
+class AnswerExport:
+    user_id: int
+    question_text: str
+    name: str
+    username: str | None
+
+    @property
+    def key(self):
+        return self.user_id, self.question_text
+
+
 @dataclass(frozen=True)
 class Question:
     text: str
@@ -116,6 +138,7 @@ class Database:
                 await conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_questions_position ON questions(position)"
                 )
+                await self._migrate_answer_sheet_state(conn)
                 initialized = await conn.execute(
                     "INSERT OR IGNORE INTO match_state VALUES (1, 0, 1, 0)"
                 )
@@ -126,6 +149,37 @@ class Database:
         except BaseException:
             await self.close()
             raise
+
+    async def _migrate_answer_sheet_state(self, conn):
+        if await self._one(
+            conn,
+            """
+            SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'answer_sheet_state'
+        """,
+        ):
+            return
+        await conn.execute("""
+            CREATE TABLE answer_sheet_state (
+                user_id INTEGER NOT NULL,
+                question_text TEXT NOT NULL,
+                confirmed_answer TEXT,
+                attempts TEXT NOT NULL DEFAULT '[]',
+                superseded_answer TEXT,
+                PRIMARY KEY (user_id, question_text)
+            )
+        """)
+        # Previous versions have no persisted baseline. Keep the existing local
+        # value as the starting point only when no older export is unresolved.
+        await conn.execute("""
+            INSERT INTO answer_sheet_state (user_id, question_text, confirmed_answer)
+            SELECT a.user_id, a.question_text, a.answer_text
+            FROM answers a
+            WHERE NOT EXISTS (
+                SELECT 1 FROM sync_jobs j WHERE j.job_type = 'sync_answer'
+                AND json_extract(j.payload, '$.user_id') = a.user_id
+                AND json_extract(j.payload, '$.question_text') = a.question_text
+            )
+        """)
 
     async def close(self):
         if self._conn is not None:
@@ -272,6 +326,9 @@ class Database:
             )
             if not user:
                 return ()
+            await conn.execute(
+                "DELETE FROM answer_sheet_state WHERE user_id = ?", (user_id,)
+            )
             await conn.execute("DELETE FROM answers WHERE user_id = ?", (user_id,))
             await conn.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
             await self._delete_user_matches(conn, user_id)
@@ -383,9 +440,16 @@ class Database:
                 )
             )
 
-    async def _mark_user_dirty(self, conn, user_id):
+    @staticmethod
+    async def _invalidate_match_users(conn, user_ids):
         await conn.execute("UPDATE match_state SET version = version + 1 WHERE id = 1")
-        await conn.execute("INSERT OR IGNORE INTO dirty_matches VALUES (?)", (user_id,))
+        await conn.executemany(
+            "INSERT OR IGNORE INTO dirty_matches VALUES (?)",
+            [(uid,) for uid in user_ids],
+        )
+
+    async def _mark_user_dirty(self, conn, user_id):
+        await self._invalidate_match_users(conn, (user_id,))
         await self._enqueue(conn, "sync_matches", delay=config.SYNC_COALESCE_INTERVAL)
 
     async def _complete_if_ready(self, conn, user_id, catalog):
@@ -459,6 +523,10 @@ class Database:
             if changed:
                 removed = set(old) - incoming.keys()
                 await conn.executemany(
+                    "DELETE FROM answer_sheet_state WHERE question_text = ?",
+                    [(q,) for q in removed],
+                )
+                await conn.executemany(
                     "DELETE FROM answers WHERE question_text = ?",
                     [(q,) for q in removed],
                 )
@@ -499,23 +567,31 @@ class Database:
                 for a in answers
                 if a["name"] in users and a["question_text"] in incoming
             }
-            current = (
-                {
-                    (uid, question): answer
-                    for uid, question, answer in await conn.execute_fetchall(
-                        "SELECT user_id, question_text, answer_text FROM answers"
-                    )
+            current = {}
+            if records:
+                current = {
+                    (row["user_id"], row["question_text"]): row
+                    for row in await conn.execute_fetchall("""
+                        SELECT a.user_id, a.question_text, a.answer_text, s.confirmed_answer, s.attempts
+                        FROM answers a LEFT JOIN answer_sheet_state s USING (user_id, question_text)
+                    """)
                 }
-                if records
-                else {}
-            )
-            updates = [
-                (uid, question, answer)
-                for (uid, question), answer in records.items()
-                if (uid, question) not in pending
-                and current.get((uid, question)) != answer
-            ]
+            updates, state = [], []
+            for key, remote in records.items():
+                previous = current.get(key)
+                local = previous["answer_text"] if previous else None
+                if (
+                    key in pending
+                    and remote != local
+                    and not self._sheet_changed(previous, remote)
+                ):
+                    continue
+                superseded = local if key in pending and local != remote else None
+                state.append((*key, remote, "[]", superseded))
+                if local != remote:
+                    updates.append((*key, remote))
             await conn.executemany(SET_ANSWER, updates)
+            await conn.executemany(SAVE_SHEET_STATE, state)
             if changed:
                 await conn.execute(
                     "UPDATE match_state SET version = version + 1, full_rebuild = 1 WHERE id = 1"
@@ -526,20 +602,14 @@ class Database:
                 }
                 dirty = {uid for uid, _, _ in updates} & completed
                 if dirty:
-                    await conn.execute(
-                        "UPDATE match_state SET version = version + 1 WHERE id = 1"
-                    )
-                    await conn.executemany(
-                        "INSERT OR IGNORE INTO dirty_matches VALUES (?)",
-                        [(uid,) for uid in dirty],
-                    )
+                    await self._invalidate_match_users(conn, dirty)
             roster_id = await self._enqueue(
                 conn, "sync_roster", {"ensure_questions": True}
             )
             match_id = await self._enqueue(
                 conn, "sync_matches", delay=config.SYNC_COALESCE_INTERVAL
             )
-            return roster_id, match_id
+            return (roster_id, match_id), len(state)
 
     async def force_match_sync(self):
         async with self.get_db(write=True) as conn:
@@ -621,21 +691,93 @@ class Database:
                 (user_id, user_id),
             )
 
-    async def get_answer_exports(self, keys):
+    @staticmethod
+    async def _answer_export_rows(conn, keys):
         if not keys:
             return []
         values = ", ".join("(?, ?)" for _ in keys)
         params = [value for key in keys for value in key]
-        async with self.get_db() as conn:
-            return await conn.execute_fetchall(
-                f"""
-                WITH requested(user_id, question_text) AS (VALUES {values})
-                SELECT a.question_text, u.name, u.username, a.answer_text
-                FROM requested r JOIN answers a USING (user_id, question_text)
-                JOIN users u USING (user_id) JOIN questions q USING (question_text)
-                ORDER BY q.position, a.user_id
+        return await conn.execute_fetchall(
+            f"""
+            WITH requested(user_id, question_text) AS (VALUES {values})
+            SELECT a.user_id, a.question_text, u.name, u.username, u.status, a.answer_text,
+                   s.confirmed_answer, s.attempts
+            FROM requested r
+            JOIN answers a USING (user_id, question_text)
+            JOIN users u USING (user_id) JOIN questions q USING (question_text)
+            LEFT JOIN answer_sheet_state s USING (user_id, question_text)
+            ORDER BY q.position, a.user_id
             """,
-                params,
+            params,
+        )
+
+    async def get_answer_exports(self, keys):
+        async with self.get_db() as conn:
+            return [
+                AnswerExport(
+                    row["user_id"],
+                    row["question_text"],
+                    row["name"],
+                    row["username"],
+                )
+                for row in await self._answer_export_rows(conn, keys)
+            ]
+
+    @staticmethod
+    def _sheet_changed(previous, remote):
+        if not remote:
+            return False
+        return previous is None or (
+            remote != previous["confirmed_answer"]
+            and remote not in json.loads(previous["attempts"] or "[]")
+        )
+
+    async def prepare_answer_exports(self, observations):
+        # The worker must commit its intended values before making the request.
+        # If Sheets times out after writing, those values are recognizable on replay.
+        async with self.get_db(write=True) as conn:
+            chosen, state, updates, dirty = {}, [], [], set()
+            for row in await self._answer_export_rows(conn, observations):
+                key = row["user_id"], row["question_text"]
+                original, remote = observations[key]
+                if row["name"] != original.name:
+                    continue
+                local = row["answer_text"]
+                if remote == local or self._sheet_changed(row, remote):
+                    chosen[key] = remote
+                    state.append(
+                        (*key, remote, "[]", local if remote != local else None)
+                    )
+                    if remote != local:
+                        updates.append((*key, remote))
+                        if row["status"] == "complete":
+                            dirty.add(row["user_id"])
+                    continue
+                attempts = json.loads(row["attempts"] or "[]")
+                if local not in attempts:
+                    attempts.append(local)
+                chosen[key] = local
+                state.append((*key, remote, json.dumps(attempts), None))
+
+            await conn.executemany(SET_ANSWER, updates)
+            await conn.executemany(SAVE_SHEET_STATE, state)
+            if dirty:
+                await self._invalidate_match_users(conn, dirty)
+                await self._enqueue(
+                    conn, "sync_matches", delay=config.SYNC_COALESCE_INTERVAL
+                )
+            return chosen
+
+    async def confirm_answer_exports(self, written):
+        async with self.get_db(write=True) as conn:
+            # A user can be deleted while the API request is in flight.
+            # UPDATE preserves that deletion if the corresponding state row is gone.
+            await conn.executemany(
+                """
+                UPDATE answer_sheet_state SET confirmed_answer = ?, attempts = '[]'
+                WHERE user_id = ? AND question_text = ?
+            """,
+                [(answer, *key) for key, answer in written.items()],
             )
 
     async def recover_jobs(self):

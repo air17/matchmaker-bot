@@ -31,6 +31,10 @@ class StaleMetadata(Exception):
     pass
 
 
+class AnswerChanged(Exception):
+    """The answer cell changed between the lookup and the conditional write."""
+
+
 def get_creds():
     return Credentials.from_service_account_file(
         config.GOOGLE_CREDENTIALS_FILE,
@@ -113,6 +117,24 @@ def _update_cells(tab, rows, first=0, end=None, width=None):
         target["endColumnIndex"] = width
     return {
         "updateCells": {"range": target, "rows": rows, "fields": "userEnteredValue"}
+    }
+
+
+def _replace_answer(tab, index, seen, answer):
+    return {
+        "findReplace": {
+            "find": seen,
+            "replacement": answer,
+            "matchCase": True,
+            "matchEntireCell": True,
+            "range": {
+                "sheetId": tab.id,
+                "startRowIndex": index,
+                "endRowIndex": index + 1,
+                "startColumnIndex": 2,
+                "endColumnIndex": 3,
+            },
+        }
     }
 
 
@@ -378,11 +400,27 @@ class GoogleSheets:
         return tabs
 
     async def _write(
-        self, spreadsheet, units, *, method="batch_update", field="requests", **extra
+        self,
+        spreadsheet,
+        units,
+        *,
+        method="batch_update",
+        field="requests",
+        verify_answers=False,
+        **extra,
     ):
         bodies = batches(units, field, self.max_bytes, self.max_operations, **extra)
         while body := await asyncio.to_thread(next, bodies, None):
-            await self._call(method, spreadsheet, body=body)
+            result = await self._call(method, spreadsheet, body=body)
+            if verify_answers:
+                replacements = sum("findReplace" in request for request in body[field])
+                if replacements:
+                    changed = sum(
+                        reply.get("findReplace", {}).get("occurrencesChanged", 0)
+                        for reply in result.get("replies", [])
+                    )
+                    if changed != replacements:
+                        raise AnswerChanged()
 
     async def _read(self, spreadsheet, titles, cells):
         values = {}
@@ -567,54 +605,79 @@ class GoogleSheets:
         )
         return tabs
 
-    async def upsert_answers(self, questions, exports):
+    async def upsert_answers(self, questions, exports, *, reconcile):
         if not exports:
-            return
+            return {}
         positions = {
             question.text: f"Вопрос {index}"
             for index, question in enumerate(questions, 1)
         }
         groups = defaultdict(list)
-        for text, name, username, answer in exports:
-            groups[positions[text]].append((text, name, username, answer))
+        for export in exports:
+            groups[positions[export.question_text]].append(export)
         tabs = await self._tabs(self.b)
         rows = await self._read(
             self.b, (title for title in groups if title in tabs), "A:C"
         )
         if any(
-            _heading(rows.get(title, [])) != exports[0][0]
-            for title, exports in groups.items()
+            _heading(rows.get(title, [])) != items[0].question_text
+            for title, items in groups.items()
         ):
             tabs = await self.ensure_question_sheets(questions)
             rows = await self._read(self.b, groups, "A:C")
 
-        def plan():
-            updates, duplicates = [], []
+        def locate_rows():
+            located = defaultdict(list)
+            observations = {}
             for title, items in groups.items():
-                tab = tabs[title]
                 existing = rows[title]
-                if _heading(existing) != items[0][0]:
+                if _heading(existing) != items[0].question_text:
                     raise StaleMetadata()
                 by_name = defaultdict(list)
                 for index, row in enumerate(existing[2:], 2):
                     if row and row[0]:
                         by_name[str(row[0]).strip()].append(index)
+                for export in items:
+                    matches = by_name[export.name]
+                    seen = ""
+                    index = matches[0] if matches else None
+                    # Match the importer's existing last-nonblank-row precedence.
+                    for candidate in reversed(matches):
+                        row = existing[candidate]
+                        if len(row) >= 3 and str(row[2]).strip():
+                            seen = str(row[2])
+                            index = candidate
+                            break
+                    observations[export.key] = export, seen.strip() or None
+                    located[title].append(
+                        (export, index, seen, [i for i in matches if i != index])
+                    )
+            return located, observations
+
+        located, observations = await asyncio.to_thread(locate_rows)
+        chosen = await reconcile(observations)
+
+        def plan():
+            updates, duplicates = [], []
+            for title, items in located.items():
+                tab = tabs[title]
+                existing = rows[title]
                 next_row = max(2, len(existing))
                 changes = []
                 redundant = []
-                for _, name, username, answer in items:
-                    matches = by_name[name]
-                    if matches:
-                        index, *extra = matches
-                        redundant.extend(extra)
-                    else:
+                for export, index, seen, extra in items:
+                    if export.key not in chosen:
+                        continue
+                    answer = chosen[export.key]
+                    profile = [export.name, export.username or ""]
+                    if index is None:
                         index = next_row
                         next_row += 1
-                    data = [name, username or "", answer]
-                    if (
-                        index >= len(existing)
-                        or data != (existing[index] + ["", "", ""])[:3]
-                    ):
+                    redundant.extend(extra)
+                    if seen and seen.strip() != answer:
+                        changes.append([_replace_answer(tab, index, seen, answer)])
+                    if not seen or profile != (existing[index] + ["", ""])[:2]:
+                        data = profile if seen else [*profile, answer]
                         changes.append(
                             [
                                 _update_cells(
@@ -622,7 +685,7 @@ class GoogleSheets:
                                     [{"values": [_cell(v) for v in data]}],
                                     index,
                                     index + 1,
-                                    3,
+                                    len(data),
                                 )
                             ]
                         )
@@ -636,12 +699,15 @@ class GoogleSheets:
             return updates, duplicates
 
         updates, duplicates = await asyncio.to_thread(plan)
-        await self._write(self.b, updates)
-        await self._write(
-            self.b, duplicates, method="values_batch_clear", field="ranges"
-        )
-        if any("updateSheetProperties" in unit[0] for unit in updates):
-            self._metadata.pop(self.b, None)
+        try:
+            await self._write(self.b, updates, verify_answers=True)
+            await self._write(
+                self.b, duplicates, method="values_batch_clear", field="ranges"
+            )
+        finally:
+            if any("updateSheetProperties" in unit[0] for unit in updates):
+                self._metadata.pop(self.b, None)
+        return chosen
 
     async def _write_tables(self, spreadsheet, tables, formatter=None):
         tabs = await self._tabs(spreadsheet)

@@ -120,7 +120,12 @@ SQLite uses WAL, `synchronous=NORMAL`, and a five-second busy timeout.
 WAL with `NORMAL` protects consistency but may lose recent commits after a power failure.
 
 `/update` imports administrator edits to questions and answers.
-A local answer awaiting export takes precedence over its copy in Sheets.
+The worker stores the last confirmed value for each answer in SQLite.
+When the Sheet still has that value, the worker exports a newer local answer.
+A different nonblank Sheet value wins automatically during import or conflicting export.
+The worker keeps the latest superseded local answer in SQLite and sends no conflict prompt.
+When an older queued answer has no known baseline, the worker keeps the existing nonblank Sheet value.
+Empty cells continue to be skipped during import.
 Question tabs follow the order in Spreadsheet A and keep their answers when the questions move.
 The summary uses mutual preferences, while personal sheets include all completed participants.
 

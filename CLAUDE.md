@@ -18,6 +18,9 @@ The worker takes a snapshot before publishing and acknowledges only the jobs it 
 The worker tracks permanent failures in SQLite and sanitizes log messages.
 
 `/update` imports questions and answers.
+Keep the confirmed Sheet value and attempted exports in SQLite.
+If a manual Sheet edit conflicts with a queued answer, apply the Sheet value silently.
+Keep the latest superseded local answer in SQLite and remove it when deleting its user or question.
 `/sync` enqueues a full recalculation.
 Deletes remove the user's answers and cached pairs and enqueue Sheets cleanup.
 The summary applies mutual preferences.
